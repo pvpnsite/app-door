@@ -8,4 +8,4 @@ services:
     healthCheckPath: /health
     envVars:
       - key: UPSTREAM
-        value: https://api.nezhaproxy.com
+        value: https://api.pvpnsite.store

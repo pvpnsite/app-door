@@ -1,10 +1,18 @@
+"use strict";
+
+// P VPN app API door: a narrow, allowlisted reverse proxy in front of
+// https://api.pvpnsite.store. Installed apps fall back to this door when the
+// main API address is unreachable. It only forwards the exact calls the app
+// makes (see polpo-vpn ApiClient/VpnApi); everything else — the website,
+// payments webhooks, admin — is refused here and never reaches the backend.
+
 const http = require("http");
 const https = require("https");
 
-const upstream = new URL(process.env.UPSTREAM || "https://api.nezhaproxy.com");
+const upstream = new URL(process.env.UPSTREAM || "https://api.pvpnsite.store");
 const port = Number(process.env.PORT || 10000);
 
-/** App calls only. Anything else, including the website and payments, is refused. */
+/** Exact "METHOD path" calls the app makes. */
 const allowed = new Set([
   "POST /v1/auth/login",
   "POST /v1/auth/register",
@@ -15,16 +23,49 @@ const allowed = new Set([
   "POST /v1/auth/web-handoff",
   "GET /v1/plans",
   "GET /v1/me",
+  "DELETE /v1/me",
   "GET /v1/subscription",
   "POST /v1/devices",
   "GET /v1/devices",
   "GET /v1/servers",
+  "GET /v1/time",
   "POST /v1/connect",
+  "POST /v1/connect/outcome",
   "GET /v1/app/update",
   "POST /v1/feedback",
+  "POST /v1/orders",
+  "GET /v1/telegram/link",
+  "POST /v1/telegram/link",
+  "DELETE /v1/telegram/link",
+  "POST /v1/gift-codes/redeem",
+  "POST /v1/billing/huawei/verify",
+  "POST /v1/billing/huawei/restore",
 ]);
 
-const forwardRequest = ["accept", "authorization", "content-type", "x-encrypted", "x-device-token"];
+/** Parameterised calls: DELETE /v1/devices/{deviceId} (remove a device). */
+const allowedPatterns = [/^DELETE \/v1\/devices\/[^/]+$/];
+
+function isAllowed(method, pathname) {
+  const key = `${method} ${pathname}`;
+  return allowed.has(key) || allowedPatterns.some((re) => re.test(key));
+}
+
+// Request headers the app sends and the backend relies on. Idempotency-Key
+// matters: without it a retried POST /v1/orders is no longer deduplicated.
+const forwardRequest = [
+  "accept",
+  "authorization",
+  "content-type",
+  "x-encrypted",
+  "x-device-token",
+  "idempotency-key",
+  "user-agent",
+];
+
+// Response headers the app relies on. X-Request-Id is load-bearing: an empty
+// 2xx reply only counts as "our API" for the app when it carries one, so
+// dropping it makes the app forget this door mid-flow.
+const forwardResponse = ["content-type", "x-request-id", "retry-after"];
 
 function send(res, status, body) {
   const payload = JSON.stringify(body);
@@ -43,7 +84,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (!allowed.has(`${req.method} ${url.pathname}`)) {
+  if (!isAllowed(req.method, url.pathname)) {
     send(res, 404, { error: { code: "NOT_FOUND", message: "Not found." } });
     return;
   }
@@ -52,6 +93,15 @@ const server = http.createServer((req, res) => {
   for (const name of forwardRequest) {
     const value = req.headers[name];
     if (value) headers[name] = value;
+  }
+  // Informational only: the backend trusts forwarded chains from its local
+  // reverse proxy, so through this door all clients share the door's egress
+  // IP for IP-keyed limits. It is still useful in upstream logs.
+  const clientIp = req.socket.remoteAddress;
+  if (clientIp) {
+    headers["x-forwarded-for"] = req.headers["x-forwarded-for"]
+      ? `${req.headers["x-forwarded-for"]}, ${clientIp}`
+      : clientIp;
   }
 
   const outgoing = https.request(
@@ -66,13 +116,15 @@ const server = http.createServer((req, res) => {
     },
     (incoming) => {
       const responseHeaders = {};
-      if (incoming.headers["content-type"]) responseHeaders["content-type"] = incoming.headers["content-type"];
+      for (const name of forwardResponse) {
+        if (incoming.headers[name]) responseHeaders[name] = incoming.headers[name];
+      }
       res.writeHead(incoming.statusCode || 502, responseHeaders);
       incoming.pipe(res);
     }
   );
 
-  outgoing.on("timeout", () => outgoing.destroy());
+  outgoing.on("timeout", () => outgoing.destroy(new Error("upstream timeout")));
   outgoing.on("error", () => {
     if (!res.headersSent) {
       send(res, 502, { error: { code: "UPSTREAM", message: "The service is unavailable." } });
@@ -80,6 +132,7 @@ const server = http.createServer((req, res) => {
       res.destroy();
     }
   });
+  req.on("aborted", () => outgoing.destroy());
   req.pipe(outgoing);
 });
 
