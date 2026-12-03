@@ -9,3 +9,10 @@ services:
     envVars:
       - key: UPSTREAM
         value: https://api.pvpnsite.store
+      # Same value as DOOR_PROXY_SECRET on the API server (32+ characters).
+      # Set it in the Render dashboard; it is never stored in this file.
+      - key: DOOR_KEY
+        sync: false
+      # Render fills this header with the caller's address.
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip

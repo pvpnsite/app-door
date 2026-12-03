@@ -8,9 +8,33 @@
 
 const http = require("http");
 const https = require("https");
+const net = require("net");
 
 const upstream = new URL(process.env.UPSTREAM || "https://api.pvpnsite.store");
 const port = Number(process.env.PORT || 10000);
+
+// Shared secret with the backend (its DOOR_PROXY_SECRET, 32+ characters).
+// With it set, the door tells the backend each caller's own address, so the
+// backend's per-IP limits stay per person. Without it every caller behind
+// this door shares the door's address and one set of limits.
+const doorKey = (process.env.DOOR_KEY || "").trim();
+
+// Header the hosting platform fills with the caller's address and that the
+// caller cannot set themselves. On Render use "cf-connecting-ip". Do not use
+// "x-forwarded-for": Render appends to whatever the caller sent, so its first
+// entry can be made up. Empty means "use the socket address".
+const clientIpHeader = (process.env.CLIENT_IP_HEADER || "").trim().toLowerCase();
+
+/** The caller's address as this door can prove it, or "" when it cannot. */
+function clientIpOf(req) {
+  if (clientIpHeader) {
+    const value = req.headers[clientIpHeader];
+    const ip = typeof value === "string" ? value.trim() : "";
+    if (net.isIP(ip)) return ip;
+  }
+  const peer = String((req.socket && req.socket.remoteAddress) || "").replace(/^::ffff:/i, "");
+  return net.isIP(peer) ? peer : "";
+}
 
 /** Exact "METHOD path" calls the app makes. */
 const allowed = new Set([
@@ -94,14 +118,20 @@ const server = http.createServer((req, res) => {
     const value = req.headers[name];
     if (value) headers[name] = value;
   }
-  // Informational only: the backend trusts forwarded chains from its local
-  // reverse proxy, so through this door all clients share the door's egress
-  // IP for IP-keyed limits. It is still useful in upstream logs.
-  const clientIp = req.socket.remoteAddress;
-  if (clientIp) {
+  // Informational only (upstream logs): the backend does not trust this chain.
+  const peerIp = req.socket.remoteAddress;
+  if (peerIp) {
     headers["x-forwarded-for"] = req.headers["x-forwarded-for"]
-      ? `${req.headers["x-forwarded-for"]}, ${clientIp}`
-      : clientIp;
+      ? `${req.headers["x-forwarded-for"]}, ${peerIp}`
+      : peerIp;
+  }
+  // What the backend does trust: the caller's address, proven with the shared
+  // secret. Callers cannot send these two themselves: only the headers listed
+  // in forwardRequest are copied from the incoming request.
+  const clientIp = clientIpOf(req);
+  if (doorKey.length >= 32 && clientIp) {
+    headers["x-door-key"] = doorKey;
+    headers["x-door-client-ip"] = clientIp;
   }
 
   const outgoing = https.request(
@@ -136,4 +166,8 @@ const server = http.createServer((req, res) => {
   req.pipe(outgoing);
 });
 
-server.listen(port);
+if (require.main === module) {
+  server.listen(port);
+}
+
+module.exports = { server, clientIpOf, isAllowed };
